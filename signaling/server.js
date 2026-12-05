@@ -189,6 +189,14 @@ wss.on('connection', ws => {
           clearTimeout(room.timer);
           room.timer = null;
         }
+        // A client whose signaling socket dropped may rejoin under its old id,
+        // so peers with a live direct link to it keep that link.
+        if (typeof msg.peerId === 'string' && /^[a-z0-9]{6,12}$/.test(msg.peerId)) {
+          for (const p of room.peers) {
+            if (p.peerId === msg.peerId) { room.peers.delete(p); p.room = null; p.terminate(); }
+          }
+          ws.peerId = msg.peerId;
+        }
         const existingPeerIds = [...room.peers].map(p => p.peerId);
         room.peers.add(ws);
         ws.room = code;

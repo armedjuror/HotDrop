@@ -615,10 +615,9 @@
     <!-- ── Screen: Transfer ── -->
     <div class="screen" id="screen-transfer">
       <div class="disconnected-banner" id="disconnected-banner">
-        <span>⚠ All peers disconnected</span>
+        <span>⏳ Waiting for devices to reconnect…</span>
         <div style="display:flex;gap:8px;flex-shrink:0">
-          <button class="btn-sm-ghost" id="btn-new-session">New session</button>
-          <button class="btn-sm-ghost" id="btn-dismiss-banner" style="padding:5px 8px">✕</button>
+          <button class="btn-sm-ghost" id="btn-new-session">Leave room</button>
         </div>
       </div>
 
@@ -629,7 +628,10 @@
 
       <div class="room-info-bar" id="room-info-bar">
         <span>Room:<strong id="transfer-room-code">——</strong></span>
-        <button class="btn-sm-ghost" id="btn-show-qr">show QR</button>
+        <div style="display:flex;gap:8px">
+          <button class="btn-sm-ghost" id="btn-show-qr">show QR</button>
+          <button class="btn-sm-ghost" id="btn-leave">leave</button>
+        </div>
       </div>
 
       <div class="drop-zone" id="drop-zone">
@@ -656,6 +658,18 @@
     <div id="qr-modal-img"></div>
     <p class="qr-modal-hint">Scan to join this room</p>
     <button class="btn-sm-ghost" id="qr-modal-close">close</button>
+  </div>
+</div>
+
+<div class="qr-modal" id="dc-modal">
+  <div class="qr-modal-inner" style="max-width:340px">
+    <div style="font-size:2rem">🔌</div>
+    <div style="font-weight:700;font-size:1.05rem" id="dc-modal-title">Other device disconnected</div>
+    <p class="qr-modal-hint" id="dc-modal-text" style="line-height:1.7;font-size:0.78rem"></p>
+    <div style="display:flex;flex-direction:column;gap:10px;width:100%">
+      <button class="btn-primary" id="dc-modal-primary">Keep room open</button>
+      <button class="btn-secondary" id="dc-modal-secondary">Leave room</button>
+    </div>
   </div>
 </div>
 
@@ -736,6 +750,7 @@ let ws = null;
 const peers = new Map(); // peerId → { pc: RTCPeerConnection, dc: RTCDataChannel | null }
 let myRole = null;       // 'creator' | 'joiner'
 let roomCode = null;
+let myPeerId = null;     // reused when only the signaling socket reconnects
 
 // Incoming file assembly
 let incomingMeta = null;
@@ -804,8 +819,18 @@ function connectWS(onOpen, attempt = 1) {
       showToast('Cannot reach signaling server', 'error');
       return;
     }
-    const anyOpen = [...peers.values()].some(p => p.dc && p.dc.readyState === 'open');
-    if (anyOpen) return; // WebRTC already up, WS not needed
+    if (roomCode) {
+      // Signaling dropped mid-session: rejoin the same room under the same peer id
+      // so existing direct connections are kept and returning peers can still find us.
+      const code = roomCode;
+      setTimeout(() => {
+        if (ws !== sock || roomCode !== code) return;
+        resuming = true;
+        connectWS(() => wsSend({ type: 'join', code, peerId: myPeerId }));
+      }, 1500);
+      if (openPeerCount() === 0) setBadge('reconnecting', 'connecting');
+      return;
+    }
     setJoinBusy(false);
     setBadge('disconnected', 'error');
   };
@@ -822,16 +847,31 @@ async function handleSignal(msg) {
   switch (msg.type) {
     case 'created':
       roomCode = msg.code;
+      myPeerId = msg.peerId;
+      rememberRoom(msg.code);
       document.getElementById('room-code').textContent = msg.code;
       renderQR(msg.code);
       break;
 
     case 'joined':
       roomCode = msg.code;
-      // existing peers will send us offers
+      myPeerId = msg.peerId;
+      rememberRoom(msg.code);
+      resuming = false;
+      setJoinBusy(false);
+      if (!(msg.peers || []).length && openPeerCount() === 0) {
+        // Nobody else in the room right now — show the waiting screen with QR
+        document.getElementById('room-code').textContent = msg.code;
+        renderQR(msg.code);
+        showScreen('create');
+      }
+      // otherwise existing peers will send us offers
       break;
 
     case 'peer_joined': {
+      const existing = peers.get(msg.peerId);
+      if (existing && existing.dc && existing.dc.readyState === 'open') break; // signaling reconnect only
+      if (existing) onPeerDisconnected(msg.peerId); // stale half-dead link
       // Any peer already in the room creates an offer to the new joiner
       setBadge('connecting', 'connecting');
       const pc = await createPeerConnection(msg.peerId);
@@ -868,12 +908,27 @@ async function handleSignal(msg) {
       break;
     }
 
-    case 'peer_left':
+    case 'peer_left': {
+      // Their signaling socket closed; the direct link may still be fine.
+      // Real drops are caught by the connection-state handler.
+      const e = peers.get(msg.peerId);
+      if (e && e.dc && e.dc.readyState === 'open' && e.pc.connectionState === 'connected') break;
       onPeerDisconnected(msg.peerId);
       break;
+    }
 
     case 'error':
       setJoinBusy(false);
+      if (msg.message === 'Room not found' && (resuming || roomCode)) {
+        resuming = false;
+        if (openPeerCount() > 0) {
+          // Signaling restarted but the direct links are alive — keep using them
+          showToast('Signaling reset — current connections still work');
+          return;
+        }
+        roomEnded();
+        return;
+      }
       document.getElementById('join-error').textContent = msg.message;
       setBadge('idle');
       break;
@@ -911,6 +966,7 @@ function setupDataChannel(channel, peerId) {
   if (entry) entry.dc = channel;
 
   channel.onopen = () => {
+    onPeerReconnected();
     updateConnBadge();
     if (!document.getElementById('screen-transfer').classList.contains('active')) {
       document.getElementById('transfer-room-code').textContent = roomCode;
@@ -971,6 +1027,7 @@ function onPeerDisconnected(peerId) {
     }
     document.getElementById('peer-info-text').innerHTML = `Connected · <strong>0 peers</strong>`;
     document.getElementById('disconnected-banner').classList.add('visible');
+    scheduleDisconnectPrompt();
     document.getElementById('drop-zone').style.pointerEvents = 'none';
     document.getElementById('drop-zone').style.opacity = '0.4';
   } else {
@@ -1158,15 +1215,88 @@ function renderQR(code) {
 // Auto-join from URL param
 // ─────────────────────────────────────────────
 const CODE_RE = /^[A-Z0-9]{6}$/;
+const ROOM_KEY = 'hotdrop.room';
+let resuming = false; // true while rejoining a remembered room (reload / reconnect)
+
+// Remember the room for this tab so a reload rejoins it (sessionStorage = per tab)
+function rememberRoom(code) { try { sessionStorage.setItem(ROOM_KEY, code); } catch (_) {} }
+function forgetRoom() { try { sessionStorage.removeItem(ROOM_KEY); } catch (_) {} }
+function rememberedRoom() { try { return sessionStorage.getItem(ROOM_KEY); } catch (_) { return null; } }
 
 function checkAutoJoin() {
   const params = new URLSearchParams(location.search);
   const code = (params.get('join') || '').toUpperCase().trim();
-  if (!code) return;
-  // Drop the param so a reload doesn't rejoin a stale room
-  history.replaceState({}, '', location.pathname);
-  if (!CODE_RE.test(code)) return;
-  startJoin(code);
+  if (code) {
+    // Drop the param so a reload rejoins via sessionStorage, not a stale link
+    history.replaceState({}, '', location.pathname);
+    if (CODE_RE.test(code)) startJoin(code);
+    return;
+  }
+  const saved = (rememberedRoom() || '').toUpperCase();
+  if (CODE_RE.test(saved)) {
+    resuming = true;
+    startJoin(saved);
+  }
+}
+
+// ─────────────────────────────────────────────
+// Disconnect / room-ended popup
+// ─────────────────────────────────────────────
+let dcTimer = null;
+
+function showModal({ title, text, primary, secondary, onPrimary, onSecondary }) {
+  document.getElementById('dc-modal-title').textContent = title;
+  document.getElementById('dc-modal-text').textContent = text;
+  const p = document.getElementById('dc-modal-primary');
+  const s2 = document.getElementById('dc-modal-secondary');
+  p.textContent = primary;
+  p.onclick = () => { hideModal(); onPrimary && onPrimary(); };
+  s2.style.display = secondary ? '' : 'none';
+  s2.textContent = secondary || '';
+  s2.onclick = () => { hideModal(); onSecondary && onSecondary(); };
+  document.getElementById('dc-modal').classList.add('visible');
+}
+
+function hideModal() {
+  document.getElementById('dc-modal').classList.remove('visible');
+}
+
+function openPeerCount() {
+  return [...peers.values()].filter(p => p.dc && p.dc.readyState === 'open').length;
+}
+
+// Debounced: a peer that reloads is usually back within a couple of seconds
+function scheduleDisconnectPrompt() {
+  clearTimeout(dcTimer);
+  dcTimer = setTimeout(() => {
+    if (openPeerCount() > 0 || !roomCode) return;
+    if (!document.getElementById('screen-transfer').classList.contains('active')) return;
+    showModal({
+      title: 'Other device disconnected',
+      text: `Room ${roomCode} stays open. If they reload the page or scan the QR again, you'll reconnect automatically.`,
+      primary: 'Keep room open',
+      secondary: 'Leave room',
+      onSecondary: resetSession
+    });
+  }, 4000);
+}
+
+function onPeerReconnected() {
+  clearTimeout(dcTimer);
+  hideModal();
+  document.getElementById('disconnected-banner').classList.remove('visible');
+  document.getElementById('drop-zone').style.pointerEvents = '';
+  document.getElementById('drop-zone').style.opacity = '';
+}
+
+function roomEnded() {
+  const code = roomCode || rememberedRoom() || '';
+  resetSession();
+  showModal({
+    title: 'Room has ended',
+    text: `Room ${code} is no longer active. Create a new room or scan a new QR to continue.`,
+    primary: 'OK'
+  });
 }
 
 // ─────────────────────────────────────────────
@@ -1325,9 +1455,14 @@ function resetSession() {
     try { if (pc) pc.close(); } catch (_) {}
   }
   peers.clear();
-  if (ws) { try { ws.close(); } catch (_) {} ws = null; }
-  myRole = null;
   roomCode = null;
+  resuming = false;
+  forgetRoom();
+  clearTimeout(dcTimer);
+  hideModal();
+  if (ws) { ws.onclose = null; try { ws.close(); } catch (_) {} ws = null; }
+  myRole = null;
+  myPeerId = null;
   incomingMeta = null;
   incomingChunks = [];
   incomingReceived = 0;
@@ -1363,14 +1498,16 @@ document.getElementById('back-from-create').addEventListener('click', resetSessi
 document.getElementById('back-from-join').addEventListener('click', () => {
   if (ws) { ws.onclose = null; try { ws.close(); } catch (_) {} ws = null; }
   setJoinBusy(false);
+  roomCode = null;
+  resuming = false;
+  forgetRoom();
   document.getElementById('join-error').textContent = '';
   setBadge('idle');
   showScreen('home');
 });
 document.getElementById('btn-new-session').addEventListener('click', resetSession);
-document.getElementById('btn-dismiss-banner').addEventListener('click', () => {
-  document.getElementById('disconnected-banner').classList.remove('visible');
-});
+document.getElementById('btn-leave').addEventListener('click', resetSession);
+
 document.getElementById('btn-show-qr').addEventListener('click', () => {
   document.getElementById('qr-modal').classList.add('visible');
 });
