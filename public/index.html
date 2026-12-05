@@ -129,6 +129,7 @@
     }
     .btn-primary:hover { opacity: 0.88; }
     .btn-primary:active { opacity: 0.75; }
+    .btn-primary:disabled { opacity: 0.6; cursor: default; }
 
     .btn-secondary {
       display: flex;
@@ -512,6 +513,33 @@
       font-size: 0.72rem;
       color: var(--muted);
     }
+
+    /* ── QR scanner ── */
+    .scan-video-wrap {
+      position: relative;
+      width: min(78vw, 320px);
+      aspect-ratio: 1;
+      border-radius: 10px;
+      overflow: hidden;
+      background: #000;
+    }
+    .scan-video-wrap video { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .scan-frame {
+      position: absolute;
+      inset: 14%;
+      border: 2px solid var(--accent);
+      border-radius: 10px;
+      box-shadow: 0 0 0 9999px rgba(0,0,0,0.35);
+      pointer-events: none;
+    }
+    .join-or {
+      text-align: center;
+      font-size: 0.7rem;
+      color: var(--muted);
+      margin: 14px 0;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+    }
   </style>
 </head>
 <body>
@@ -538,6 +566,9 @@
       <div class="home-actions">
         <button class="btn-primary" id="btn-create">
           <span>⚡</span> Create Room
+        </button>
+        <button class="btn-secondary" id="btn-scan-home">
+          <span>📷</span> Scan QR to Join
         </button>
         <button class="btn-secondary" id="btn-join-nav">
           <span>🔗</span> Join with Code
@@ -573,6 +604,10 @@
         <div class="error-msg" id="join-error"></div>
         <button class="btn-primary" id="btn-join">
           <span>🔗</span> Join Room
+        </button>
+        <div class="join-or">or</div>
+        <button class="btn-secondary" id="btn-scan-join">
+          <span>📷</span> Scan QR
         </button>
       </div>
     </div>
@@ -621,6 +656,17 @@
     <div id="qr-modal-img"></div>
     <p class="qr-modal-hint">Scan to join this room</p>
     <button class="btn-sm-ghost" id="qr-modal-close">close</button>
+  </div>
+</div>
+
+<div class="qr-modal" id="scan-modal">
+  <div class="qr-modal-inner">
+    <div class="scan-video-wrap">
+      <video id="scan-video" playsinline muted></video>
+      <div class="scan-frame"></div>
+    </div>
+    <p class="qr-modal-hint" id="scan-hint">Point the camera at a HotDrop QR code</p>
+    <button class="btn-sm-ghost" id="scan-close">close</button>
   </div>
 </div>
 
@@ -754,11 +800,13 @@ function connectWS(onOpen, attempt = 1) {
         return;
       }
       setBadge('error', 'error');
+      setJoinBusy(false);
       showToast('Cannot reach signaling server', 'error');
       return;
     }
     const anyOpen = [...peers.values()].some(p => p.dc && p.dc.readyState === 'open');
     if (anyOpen) return; // WebRTC already up, WS not needed
+    setJoinBusy(false);
     setBadge('disconnected', 'error');
   };
 }
@@ -825,6 +873,7 @@ async function handleSignal(msg) {
       break;
 
     case 'error':
+      setJoinBusy(false);
       document.getElementById('join-error').textContent = msg.message;
       setBadge('idle');
       break;
@@ -916,6 +965,10 @@ function onPeerDisconnected(peerId) {
   const stillConnected = [...peers.values()].filter(p => p.dc && p.dc.readyState === 'open').length;
   if (stillConnected === 0) {
     setBadge('disconnected', 'error');
+    if (document.getElementById('screen-join').classList.contains('active')) {
+      setJoinBusy(false);
+      document.getElementById('join-error').textContent = 'Could not connect to the other device. Try again.';
+    }
     document.getElementById('peer-info-text').innerHTML = `Connected · <strong>0 peers</strong>`;
     document.getElementById('disconnected-banner').classList.add('visible');
     document.getElementById('drop-zone').style.pointerEvents = 'none';
@@ -1104,13 +1157,132 @@ function renderQR(code) {
 // ─────────────────────────────────────────────
 // Auto-join from URL param
 // ─────────────────────────────────────────────
+const CODE_RE = /^[A-Z0-9]{6}$/;
+
 function checkAutoJoin() {
   const params = new URLSearchParams(location.search);
-  const code = params.get('join');
-  if (code) {
-    document.getElementById('code-input').value = code.toUpperCase();
-    startJoin(code.toUpperCase());
+  const code = (params.get('join') || '').toUpperCase().trim();
+  if (!code) return;
+  // Drop the param so a reload doesn't rejoin a stale room
+  history.replaceState({}, '', location.pathname);
+  if (!CODE_RE.test(code)) return;
+  startJoin(code);
+}
+
+// ─────────────────────────────────────────────
+// QR scanner — BarcodeDetector where available (Chrome/Android),
+// jsQR fallback (iOS Safari, Firefox), loaded only when needed
+// ─────────────────────────────────────────────
+let scanStream = null;
+let scanActive = false;
+
+function codeFromQR(text) {
+  const raw = (text || '').trim();
+  try {
+    const url = new URL(raw);
+    const c = (url.searchParams.get('join') || '').toUpperCase();
+    if (CODE_RE.test(c)) return c;
+  } catch (_) {}
+  const c = raw.toUpperCase();
+  return CODE_RE.test(c) ? c : null;
+}
+
+function loadJsQR() {
+  if (window.jsQR) return Promise.resolve(window.jsQR);
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js';
+    s.integrity = 'sha384-b5Ya4Bq3qCyz39m2ISh+4DxjAIljdeFwK/BsXLuj9gugaNwAcj/ia15fxNZL9Nlx';
+    s.crossOrigin = 'anonymous';
+    s.onload = () => window.jsQR ? resolve(window.jsQR) : reject(new Error('jsQR missing'));
+    s.onerror = () => reject(new Error('Could not load QR decoder'));
+    document.head.appendChild(s);
+  });
+}
+
+async function makeDecoder() {
+  if ('BarcodeDetector' in window) {
+    try {
+      const formats = await BarcodeDetector.getSupportedFormats();
+      if (formats.includes('qr_code')) {
+        const det = new BarcodeDetector({ formats: ['qr_code'] });
+        return async video => {
+          const codes = await det.detect(video);
+          return codes.length ? codes[0].rawValue : null;
+        };
+      }
+    } catch (_) {}
   }
+  const jsQR = await loadJsQR();
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  return async video => {
+    const w = video.videoWidth, h = video.videoHeight;
+    if (!w || !h) return null;
+    const scale = Math.min(1, 640 / Math.max(w, h));
+    canvas.width = Math.round(w * scale);
+    canvas.height = Math.round(h * scale);
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const r = jsQR(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' });
+    return r ? r.data : null;
+  };
+}
+
+async function openScanner() {
+  const modal = document.getElementById('scan-modal');
+  const video = document.getElementById('scan-video');
+  const hint = document.getElementById('scan-hint');
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showToast('Camera not available in this browser', 'error');
+    return;
+  }
+  hint.textContent = 'Point the camera at a HotDrop QR code';
+  modal.classList.add('visible');
+  scanActive = true;
+  try {
+    scanStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' } }, audio: false
+    });
+  } catch (e) {
+    closeScanner();
+    showToast(e && e.name === 'NotAllowedError' ? 'Camera permission denied' : 'Could not open camera', 'error');
+    return;
+  }
+  if (!scanActive) { closeScanner(); return; }
+  video.srcObject = scanStream;
+  try { await video.play(); } catch (_) {}
+
+  let decode;
+  try { decode = await makeDecoder(); }
+  catch (e) { hint.textContent = e.message + ' — enter the code instead'; return; }
+
+  const tick = async () => {
+    if (!scanActive) return;
+    try {
+      const text = await decode(video);
+      if (text) {
+        const code = codeFromQR(text);
+        if (code) {
+          if (navigator.vibrate) navigator.vibrate(60);
+          closeScanner();
+          startJoin(code);
+          return;
+        }
+        hint.textContent = 'That QR isn\'t a HotDrop room';
+      }
+    } catch (_) {}
+    setTimeout(tick, 200);
+  };
+  tick();
+}
+
+function closeScanner() {
+  scanActive = false;
+  if (scanStream) { scanStream.getTracks().forEach(t => t.stop()); scanStream = null; }
+  const video = document.getElementById('scan-video');
+  video.srcObject = null;
+  document.getElementById('scan-modal').classList.remove('visible');
 }
 
 // ─────────────────────────────────────────────
@@ -1126,14 +1298,25 @@ function startJoin(code) {
   if (!code) {
     code = document.getElementById('code-input').value.toUpperCase().trim();
   }
-  if (code.length < 6) {
-    document.getElementById('join-error').textContent = 'Code must be 6 characters';
+  const input = document.getElementById('code-input');
+  const err = document.getElementById('join-error');
+  showScreen('join');
+  input.value = code;
+  if (!CODE_RE.test(code)) {
+    err.textContent = 'Code must be 6 letters or digits';
     return;
   }
-  document.getElementById('join-error').textContent = '';
+  err.textContent = '';
+  setJoinBusy(true);
   myRole = 'joiner';
   setBadge('joining', 'connecting');
   connectWS(() => wsSend({ type: 'join', code }));
+}
+
+function setJoinBusy(busy) {
+  const btn = document.getElementById('btn-join');
+  btn.disabled = busy;
+  btn.innerHTML = busy ? '<span>⏳</span> Joining…' : '<span>🔗</span> Join Room';
 }
 
 function resetSession() {
@@ -1156,6 +1339,8 @@ function resetSession() {
   document.getElementById('drop-zone').style.pointerEvents = '';
   document.getElementById('drop-zone').style.opacity = '';
   document.getElementById('code-input').value = '';
+  document.getElementById('join-error').textContent = '';
+  setJoinBusy(false);
   setBadge('idle');
   showScreen('home');
   // Clean URL
@@ -1168,9 +1353,17 @@ function resetSession() {
 document.getElementById('btn-create').addEventListener('click', startCreate);
 document.getElementById('btn-join-nav').addEventListener('click', () => showScreen('join'));
 document.getElementById('btn-join').addEventListener('click', () => startJoin());
+document.getElementById('btn-scan-home').addEventListener('click', openScanner);
+document.getElementById('btn-scan-join').addEventListener('click', openScanner);
+document.getElementById('scan-close').addEventListener('click', closeScanner);
+document.getElementById('scan-modal').addEventListener('click', e => {
+  if (e.target === e.currentTarget) closeScanner();
+});
 document.getElementById('back-from-create').addEventListener('click', resetSession);
 document.getElementById('back-from-join').addEventListener('click', () => {
-  if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+  if (ws) { ws.onclose = null; try { ws.close(); } catch (_) {} ws = null; }
+  setJoinBusy(false);
+  document.getElementById('join-error').textContent = '';
   setBadge('idle');
   showScreen('home');
 });
