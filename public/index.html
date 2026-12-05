@@ -641,15 +641,41 @@
 </footer>
 <script>
 // ─────────────────────────────────────────────
-// Config — auto-detects same-origin (Railway) or localhost for dev
+// Config — signaling is always same-origin (the Node server serves both)
 // ─────────────────────────────────────────────
 const { WS_URL, IS_LOCAL } = (() => {
   const host = window.location.hostname;
   const isLocal = host === 'localhost' || host === '127.0.0.1' || /^192\.168\./.test(host) || /^10\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host);
-  const proto = isLocal ? 'ws' : 'wss';
-  const port = isLocal ? `:${window.location.port || 5821}` : '';
-  return { WS_URL: `${proto}://${host}${port}`, IS_LOCAL: isLocal };
+  return { WS_URL: `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`, IS_LOCAL: isLocal };
 })();
+
+// ICE servers: STUN always; TURN relay (Cloudflare) when the server has it configured.
+const FALLBACK_ICE = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' }
+];
+let iceServers = FALLBACK_ICE;
+let iceFetchedAt = 0;
+const ICE_REFRESH_MS = 30 * 60 * 1000; // server issues ~2h credentials
+
+async function loadIceServers() {
+  if (iceFetchedAt && Date.now() - iceFetchedAt < ICE_REFRESH_MS) return iceServers;
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 4000);
+    const res = await fetch('/api/ice', { cache: 'no-store', signal: ctrl.signal });
+    clearTimeout(t);
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data.iceServers) && data.iceServers.length) {
+        iceServers = data.iceServers;
+        iceFetchedAt = Date.now();
+      }
+    }
+  } catch (_) { /* keep STUN-only fallback */ }
+  return iceServers;
+}
+loadIceServers();
 
 if (IS_LOCAL) {
   document.querySelector('.logo').innerHTML = 'Hot<span>Drop</span><em>.local</em>';
@@ -693,24 +719,44 @@ function setBadge(text, cls) {
 // ─────────────────────────────────────────────
 // WebSocket connection to signaling server
 // ─────────────────────────────────────────────
-function connectWS(onOpen) {
-  if (ws) { try { ws.close(); } catch (_) {} ws = null; }
-  setBadge('connecting', 'connecting');
-  ws = new WebSocket(WS_URL);
+// Retry with backoff so a server restart or flaky network doesn't fail the first attempt
+const WS_MAX_ATTEMPTS = 8;
+let signalQueue = Promise.resolve();
 
-  ws.onopen = () => {
+function connectWS(onOpen, attempt = 1) {
+  if (ws) { ws.onclose = null; ws.onerror = null; try { ws.close(); } catch (_) {} ws = null; }
+  setBadge(attempt > 1 ? 'retrying' : 'connecting', 'connecting');
+  const sock = new WebSocket(WS_URL);
+  ws = sock;
+  let opened = false;
+
+  sock.onopen = () => {
+    opened = true;
     setBadge('signaling', 'connecting');
     onOpen();
   };
 
-  ws.onmessage = e => handleSignal(JSON.parse(e.data));
-
-  ws.onerror = () => {
-    setBadge('error', 'error');
-    showToast('Cannot reach signaling server', 'error');
+  // Process signals strictly in order: an ICE candidate must not be applied
+  // before the offer/answer it belongs to has finished setRemoteDescription.
+  sock.onmessage = e => {
+    let msg;
+    try { msg = JSON.parse(e.data); } catch { return; }
+    signalQueue = signalQueue.then(() => handleSignal(msg)).catch(err => console.error('signal', err));
   };
 
-  ws.onclose = () => {
+  sock.onerror = () => {}; // handled in onclose
+
+  sock.onclose = () => {
+    if (ws !== sock) return;
+    if (!opened) {
+      if (attempt < WS_MAX_ATTEMPTS) {
+        setTimeout(() => { if (ws === sock) connectWS(onOpen, attempt + 1); }, Math.min(1000 * 2 ** (attempt - 1), 10000));
+        return;
+      }
+      setBadge('error', 'error');
+      showToast('Cannot reach signaling server', 'error');
+      return;
+    }
     const anyOpen = [...peers.values()].some(p => p.dc && p.dc.readyState === 'open');
     if (anyOpen) return; // WebRTC already up, WS not needed
     setBadge('disconnected', 'error');
@@ -789,12 +835,7 @@ async function handleSignal(msg) {
 // WebRTC
 // ─────────────────────────────────────────────
 async function createPeerConnection(peerId) {
-  const pc = new RTCPeerConnection({
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' }
-    ]
-  });
+  const pc = new RTCPeerConnection({ iceServers: await loadIceServers() });
 
   peers.set(peerId, { pc, dc: null });
 
@@ -805,6 +846,7 @@ async function createPeerConnection(peerId) {
   pc.onconnectionstatechange = () => {
     if (pc.connectionState === 'connected') {
       updateConnBadge();
+      detectRoute(pc, peerId);
     } else if (['disconnected', 'failed', 'closed'].includes(pc.connectionState)) {
       onPeerDisconnected(peerId);
     }
@@ -834,10 +876,31 @@ function setupDataChannel(channel, peerId) {
   channel.onmessage = e => handleDataMessage(e.data);
 }
 
+// Work out whether a peer link is direct (P2P) or going through the TURN relay
+async function detectRoute(pc, peerId) {
+  try {
+    const stats = await pc.getStats();
+    let pair = null;
+    stats.forEach(s => {
+      if (s.type === 'transport' && s.selectedCandidatePairId) pair = stats.get(s.selectedCandidatePairId);
+    });
+    if (!pair) stats.forEach(s => { if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pair = s; });
+    if (!pair) return;
+    const local = stats.get(pair.localCandidateId);
+    const remote = stats.get(pair.remoteCandidateId);
+    const relayed = (local && local.candidateType === 'relay') || (remote && remote.candidateType === 'relay');
+    const entry = peers.get(peerId);
+    if (entry) { entry.route = relayed ? 'relayed' : 'direct'; updateConnBadge(); }
+  } catch (_) {}
+}
+
 function updateConnBadge() {
-  const count = [...peers.values()].filter(p => p.dc && p.dc.readyState === 'open').length;
+  const open = [...peers.values()].filter(p => p.dc && p.dc.readyState === 'open');
+  const count = open.length;
   if (count > 0) {
-    setBadge(count === 1 ? '1 peer' : `${count} peers`, 'connected');
+    const routes = new Set(open.map(p => p.route).filter(Boolean));
+    const route = routes.size === 1 ? ` · ${[...routes][0]}` : routes.size > 1 ? ' · mixed' : '';
+    setBadge((count === 1 ? '1 peer' : `${count} peers`) + route, 'connected');
     document.getElementById('peer-info-text').innerHTML =
       `Connected · <strong>${count} ${count === 1 ? 'peer' : 'peers'}</strong>`;
   }

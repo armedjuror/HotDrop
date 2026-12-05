@@ -1,4 +1,4 @@
-const CACHE = 'hotdrop-v1.0.3';
+const CACHE = 'hotdrop-v1.1.0';
 const STATIC = ['/', '/index.html', '/manifest.json', '/icon-192.svg', '/icon-512.svg'];
 
 self.addEventListener('install', e => {
@@ -14,11 +14,27 @@ self.addEventListener('activate', e => {
 });
 
 self.addEventListener('fetch', e => {
-  // Never cache API or WebSocket
-  if (e.request.url.includes('/api/') || e.request.url.startsWith('ws')) return;
+  const req = e.request;
+  const url = new URL(req.url);
+  // Only handle same-origin GETs; never touch API, status or WebSocket traffic
+  if (req.method !== 'GET' || url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/') || url.pathname === '/status') return;
+
+  // Pages: network-first so config/app updates land immediately; cache is the offline fallback
+  if (req.mode === 'navigate') {
+    e.respondWith(
+      fetch(req).then(res => {
+        if (res.ok) { const copy = res.clone(); caches.open(CACHE).then(c => c.put('/index.html', copy)); }
+        return res;
+      }).catch(() => caches.match('/index.html'))
+    );
+    return;
+  }
+
+  // Static assets: cache-first
   e.respondWith(
-    caches.match(e.request).then(cached => cached || fetch(e.request).then(res => {
-      if (res.ok) caches.open(CACHE).then(c => c.put(e.request, res.clone()));
+    caches.match(req).then(cached => cached || fetch(req).then(res => {
+      if (res.ok) { const copy = res.clone(); caches.open(CACHE).then(c => c.put(req, copy)); }
       return res;
     }))
   );
